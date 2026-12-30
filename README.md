@@ -39,9 +39,19 @@ pick `*.tzf` files plus `silero_vad.onnx`.
 | 🎙️ **Record** | Capture a note, then transcribe it the same way. |
 | ⚡ **Live captions** | Engines' streaming mode: committed words stay, the not-yet-final tail is shown in the accent colour and replaced as it firms up. |
 | 📤 **Share to tinyasr** | *Share* or *Open with* an `audio/*` file from any app and it transcribes immediately. |
-| 🗣️ **Phone speech engine** | Registers an `android.speech.RecognitionService`: select it once and every keyboard, search box and app dictates offline through it. |
+| 🗣️ **Phone speech engine** | Registers an `android.speech.RecognitionService`: select it once and any app using Android's `SpeechRecognizer` API dictates offline through it. |
 | 🔒 **Private by construction** | No `INTERNET` permission. Audio and text never leave the device. |
 | 💾 **Portable results** | Copy, save a `.txt`, or share through the system sheet. |
+
+> **Using with a keyboard:** Android separates `SpeechRecognizer` apps from
+> Voice IMEs. Keyboards that call `SpeechRecognizer` directly (such as the
+> GitHub/F-Droid build of HeliBoard) work out of the box once tinyasr is
+> selected as the system speech recognizer. Play Store keyboards that delegate
+> their mic key to a Voice IME (such as Fossify Keyboard, Unexpected Keyboard,
+> or AnySoftKeyboard) can be paired with tinyasr via a `SpeechRecognizer`
+> Voice IME bridge like **Kõnele** (turn off *Partial results* in Kõnele if an
+> editor overwrites previous lines). Gboard and SwiftKey hardcode their own
+> speech engines.
 
 ## Screenshots
 
