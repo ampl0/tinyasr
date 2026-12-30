@@ -4,6 +4,14 @@
 
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
 
+    <!-- Required on Android 11+ (API 30+) so RecognitionService can verify
+         arbitrary third-party callers' RECORD_AUDIO permission via AppOps;
+         without it, AppsFilter hides the caller and rejects startListening()
+         with ERROR_INSUFFICIENT_PERMISSIONS. Distributed outside Google Play. -->
+    <uses-permission
+        android:name="android.permission.QUERY_ALL_PACKAGES"
+        tools:ignore="QueryAllPackagesPermission" />
+
     <uses-feature
         android:name="android.hardware.microphone"
         android:required="false" />
