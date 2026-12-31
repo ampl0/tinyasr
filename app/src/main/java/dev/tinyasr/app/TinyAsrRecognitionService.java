@@ -1,244 +1,99 @@
 package dev.tinyasr.app;
 
-import android.content.Context;
 import android.content.Intent;
 import android.os.Bundle;
-import android.os.SystemClock;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.RemoteException;
 import android.speech.RecognitionService;
 import android.speech.RecognizerIntent;
 import android.speech.SpeechRecognizer;
-import android.util.Log;
 
-import java.io.File;
 import java.util.ArrayList;
-import java.util.List;
-import java.util.Locale;
+import java.util.Collections;
 
-/**
- * Exposes the engine as the phone's speech recognizer, so any app that uses
- * {@code SpeechRecognizer} (keyboards, search boxes, assistants) can dictate
- * offline. The user selects it in Settings → System → Languages → Speech →
- * "Speech recognition", or via the button in {@link MainActivity}.
- *
- * Each session runs on its own thread. The models are loaded and freed per
- * session and all engine calls happen on that one thread, as the C API
- * requires.
- */
+/** The phone's speech recognizer, for keyboards and apps that use SpeechRecognizer. */
 public class TinyAsrRecognitionService extends RecognitionService {
 
-    private static final String TAG = "tinyasr";
-    private static final long MAX_MS = 60_000;
-    private static final long STOP_AFTER_SILENCE_MS = 4_000;
-
-    private volatile Session active;
+    private final Handler main = new Handler(Looper.getMainLooper());
+    private Dictation dictation;
+    private Runnable timeout;
+    private Runnable limit;
 
     @Override
-    protected void onStartListening(Intent recognizerIntent, Callback callback) {
-        final String lang = pickLanguage(recognizerIntent);
-        final Session session = new Session(callback);
-        active = session;
-        new Thread(() -> session.run(lang), "tinyasr-stt").start();
+    protected void onStartListening(Intent intent, Callback callback) {
+        ModelStore.dir(this);
+        clearTimers();
+        String tag = intent.getStringExtra(RecognizerIntent.EXTRA_LANGUAGE);
+        String lang = tag == null ? null : tag.split("[-_]")[0];
+        timeout = this::finishListening;
+        limit = this::finishListening;
+        dictation = Dictation.start(this, lang, new Dictation.Listener() {
+            @Override
+            public void onText(String committed, String partial) {
+                main.removeCallbacks(timeout);
+                main.postDelayed(timeout, 3000);
+                send(() -> callback.partialResults(bundle((committed + " " + partial).trim())));
+            }
+
+            @Override
+            public void onDone(String text, String error) {
+                clearTimers();
+                dictation = null;
+                send(() -> {
+                    if (error != null) callback.error(SpeechRecognizer.ERROR_CLIENT);
+                    else if (text.isEmpty()) callback.error(SpeechRecognizer.ERROR_NO_MATCH);
+                    else callback.results(bundle(text));
+                });
+            }
+        });
+        if (dictation == null) return;
+        send(() -> {
+            callback.readyForSpeech(new Bundle());
+            callback.beginningOfSpeech();
+        });
+        main.postDelayed(timeout, 8000);
+        main.postDelayed(limit, 60000);
     }
 
     @Override
     protected void onStopListening(Callback callback) {
-        Session s = active;
-        if (s != null) {
-            s.stop = true;
-        }
+        finishListening();
     }
 
     @Override
     protected void onCancel(Callback callback) {
-        Session s = active;
-        if (s != null) {
-            s.discard = true;
-            s.stop = true;
-        }
-        active = null;
+        clearTimers();
+        if (dictation != null) dictation.cancel();
+        dictation = null;
     }
 
-    private static String pickLanguage(Intent intent) {
-        String tag = intent == null ? null : intent.getStringExtra(RecognizerIntent.EXTRA_LANGUAGE);
-        if (tag == null) {
-            return "";
-        }
-        int dash = tag.indexOf('-');
-        if (dash > 0) {
-            tag = tag.substring(0, dash);
-        }
-        int underscore = tag.indexOf('_');
-        if (underscore > 0) {
-            tag = tag.substring(0, underscore);
-        }
-        return tag.toLowerCase(Locale.ROOT);
+    private void finishListening() {
+        clearTimers();
+        if (dictation != null) dictation.stop();
     }
 
-    private final class Session {
-        final Callback callback;
-        volatile boolean stop;
-        volatile boolean discard;
-        volatile long lastActivity;
-        long session;
-
-        Session(Callback callback) {
-            this.callback = callback;
-        }
-
-        void run(String lang) {
-            MicCapture mic = new MicCapture();
-            long models = 0;
-            try {
-                File pack = firstPack();
-                if (pack == null || !ModelStore.hasVad(TinyAsrRecognitionService.this)) {
-                    callback.error(SpeechRecognizer.ERROR_SERVER);
-                    return;
-                }
-                models = TinyAsr.load(pack.getAbsolutePath(),
-                        ModelStore.vadFile().getAbsolutePath());
-                if (models == 0) {
-                    callback.error(SpeechRecognizer.ERROR_SERVER);
-                    return;
-                }
-                // Pin to one language when the caller asked for one; otherwise
-                // let the pack's languages compete. The engine's own pick is
-                // readily "en", so a fixed code is the safer default.
-                boolean fixed = !lang.isEmpty() && hasLang(models, lang);
-                callback.readyForSpeech(new Bundle());
-                callback.beginningOfSpeech();
-
-                session = TinyAsr.nativeSessionNew(models, fixed ? lang : null,
-                        fixed ? lang : null, 0);
-                if (session == 0) {
-                    callback.error(SpeechRecognizer.ERROR_SERVER);
-                    return;
-                }
-                lastActivity = SystemClock.elapsedRealtime();
-                Sink sink = new Sink();
-                mic.start((pcm, length, level) -> {
-                    if (stop) {
-                        return;
-                    }
-                    try {
-                        float[] f = Engine.pcm16ToFloat(pcm, length);
-                        String json = TinyAsr.nativeSessionPush(session, f, f.length);
-                        boolean changed = sink.apply(json);
-                        if (changed) {
-                            lastActivity = SystemClock.elapsedRealtime();
-                            if (!sink.partial.isEmpty()) {
-                                Bundle b = new Bundle();
-                                b.putStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION,
-                                        new ArrayList<>(List.of(sink.partial)));
-                                callback.partialResults(b);
-                            }
-                        }
-                    } catch (Throwable t) {
-                        Log.e(TAG, "push failed", t);
-                    }
-                });
-
-                long start = SystemClock.elapsedRealtime();
-                while (!stop) {
-                    if (SystemClock.elapsedRealtime() - start > MAX_MS) {
-                        break;
-                    }
-                    if (SystemClock.elapsedRealtime() - lastActivity > STOP_AFTER_SILENCE_MS) {
-                        break;
-                    }
-                    Thread.sleep(100);
-                }
-                mic.stop();
-                if (discard) {
-                    return;
-                }
-                sink.apply(TinyAsr.nativeSessionFinish(session));
-                Bundle result = new Bundle();
-                ArrayList<String> list = new ArrayList<>();
-                list.add(sink.committed.toString());
-                result.putStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION, list);
-                result.putFloatArray(SpeechRecognizer.CONFIDENCE_SCORES,
-                        new float[]{sink.committed.length() == 0 ? 0f : 1f});
-                callback.results(result);
-                callback.endOfSpeech();
-            } catch (Throwable t) {
-                Log.e(TAG, "recognition failed", t);
-                if (!discard) {
-                    try {
-                        callback.error(SpeechRecognizer.ERROR_CLIENT);
-                    } catch (Throwable ignored) {
-                        // the client is gone
-                    }
-                }
-            } finally {
-                mic.stop();
-                if (session != 0) {
-                    TinyAsr.nativeSessionFree(session);
-                    session = 0;
-                }
-                if (models != 0) {
-                    TinyAsr.nativeFree(models);
-                }
-                active = null;
-            }
-        }
-
-        /** Text assembled from the event stream. */
-        final class Sink {
-            final StringBuilder committed = new StringBuilder();
-            volatile String partial = "";
-
-            boolean apply(String json) throws Exception {
-                if (json == null || json.length() <= 2) {
-                    return false;
-                }
-                final boolean[] changed = {false};
-                Transcript.dispatch(json, new Transcript.Sink() {
-                    @Override
-                    public void commit(String text) {
-                        if (committed.length() > 0) {
-                            committed.append(' ');
-                        }
-                        committed.append(text);
-                        changed[0] = true;
-                    }
-
-                    @Override
-                    public void partial(String text) {
-                        if (!text.equals(partial)) {
-                            changed[0] = true;
-                        }
-                        partial = text;
-                    }
-
-                    @Override
-                    public void language(String l) {
-                        changed[0] = true;
-                    }
-                });
-                return changed[0];
-            }
-        }
+    private void clearTimers() {
+        if (timeout != null) main.removeCallbacks(timeout);
+        if (limit != null) main.removeCallbacks(limit);
     }
 
-    private static boolean hasLang(long models, String code) {
-        int n = TinyAsr.nativeLangCount(models);
-        for (int i = 0; i < n; i++) {
-            String c = TinyAsr.nativeLang(models, i);
-            if (c != null && c.equalsIgnoreCase(code)) {
-                return true;
-            }
+    private static Bundle bundle(String text) {
+        Bundle b = new Bundle();
+        b.putStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION,
+                new ArrayList<>(Collections.singletonList(text)));
+        return b;
+    }
+
+    private interface Call {
+        void run() throws RemoteException;
+    }
+
+    private static void send(Call call) {
+        try {
+            call.run();
+        } catch (RemoteException ignored) {
+            // the client is gone
         }
-        return false;
-    }
-
-    private File firstPack() {
-        List<File> packs = ModelStore.packs(this);
-        return packs.isEmpty() ? null : packs.get(0);
-    }
-
-    /** Convenience used by MainActivity to describe the current selection. */
-    public static String describe(Context context) {
-        List<File> packs = ModelStore.packs(context);
-        return packs.isEmpty() ? "no packs" : packs.get(0).getName();
     }
 }
